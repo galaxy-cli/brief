@@ -1,106 +1,91 @@
 # Brief
 
-A self-contained, terminal-based RSS reader. Add feeds, pull in new articles,
-and read them — either in a popup window or read aloud via text-to-speech —
-all backed by a local SQLite database.
+A self-contained command-line RSS reader and article viewer in Python. Brief bootstraps its own virtual environment on first run, parses and stores articles in SQLite, opens them in a `yad` text window, and optionally reads them aloud via `ftts`.
 
 ## Features
 
-- **Self-contained**: no separate setup script or requirements file. On
-  first run, `brief` creates its own virtual environment, installs its own
-  dependencies into it, and re-launches itself inside it automatically.
-- **RSS feed management**: add, list, and remove feeds.
-- **Article fetching**: pulls the latest entries from a feed and extracts
-  clean article text via `newspaper3k`, de-duplicated by URL.
-- **Direct URL saving**: save a single article without going through a feed.
-- **Flexible reading modes**: view an article in a popup window, optionally
-  with it read aloud via a TTS script, with automatic cleanup afterward.
-- **Flexible ID selection**: commands accept a single number, a range
-  (`1-3`), a comma/space-separated list (`1,3,5`), or `*` for everything.
-- **Persistent storage**: the database lives at a fixed location, so it
-  doesn't matter what directory you launch `brief` from.
-
-## Installation
-
-```bash
-git clone <this-repo-url>
-cd brief
-chmod +x brief
-```
-
-Put it somewhere on your `$PATH`, e.g.:
-```bash
-ln -s "$(pwd)/brief" ~/.local/bin/brief
-```
-
-That's it — no `pip install` step required up front. The first time you run
-`brief`, it will:
-1. Create a virtual environment at `~/.local/share/brief/venv`
-2. Install its dependencies into it (`feedparser`, `newspaper3k`,
-   `lxml_html_clean`)
-3. Re-launch itself inside that environment
-
-Every run after that starts straight into the shell. If the managed
-environment is ever missing a dependency (e.g. interrupted install), `brief`
-detects it automatically and reinstalls on the next run — no manual cleanup
-needed.
-
-## Usage
-
-Run `brief` to drop into its interactive shell:
-
-```
-$ brief
-Welcome to Brief - CLI RSS News
-Type 'help' or '?' for commands.
-
-(Brief)
-```
-
-### Feeds
-| Command | Description |
-|---|---|
-| `rss list` | List all configured feeds, numbered |
-| `rss add <URL> [URL...]` | Add one or more feed URLs |
-| `rss fetch <N> <IDS>` | Fetch the latest N entries from the given feed(s) and save them as articles |
-| `rss - <IDS>` | Remove feed(s) by ID (asks for confirmation) |
-
-### Articles
-| Command | Description |
-|---|---|
-| `read list` | List all saved articles, numbered |
-| `read <IDS>` or `read *` | Read article(s) aloud via TTS while displaying the text in a popup |
-| `read show <IDS>` | Display article(s) in a popup, without audio |
-| `read <IDS> -` | Same as above, then delete the article(s) afterward |
-| `read - <IDS>` | Delete article(s) without reading |
-| `url add <URL>` | Download, parse, and save a single article directly |
-
-### Other
-| Command | Description |
-|---|---|
-| `help [command]` | Show help |
-| `exit` (or Ctrl+D) | Quit |
-
-### ID Selection Syntax
-Anywhere a command takes `<IDS>`, it's referring to the position number from
-the most recent `rss list` or `read list`:
-- a single number: `3`
-- a range: `1-3`
-- several, comma- or space-separated: `1,3,5` or `1 3 5`
-- everything: `*`
+- **Zero-config bootstrapping:** Creates `~/.local/share/brief/venv` and installs required packages on first run without a separate `requirements.txt` or setup script.
+- **RSS feed & article storage:** Stores feed URLs and extracted articles in `~/.local/share/brief/news.db` using SQLite.
+- **Flexible index selection:** Select single items, comma- or space-separated lists, ranges (`1-4`), or all items (`*`) based on the most recent `list` ordering.
+- **Text & audio reading:** Displays articles in `yad` with optional text-to-speech playback through `~/.local/bin/ftts`, stopping playback and cleaning up temporary files when the window closes.
+- **Optional post-view cleanup:** Append `-` to `read` commands to delete viewed articles after closing the viewer.
 
 ## Requirements
 
-- Python 3 with the `venv` module available (on Debian/Ubuntu, if missing:
-  `sudo apt install python3-venv`)
-- [`yad`](https://github.com/v1cont/yad) for the popup reading window
-  (`sudo apt install yad`)
-- A text-to-speech script at `~/.local/bin/ftts`, used when reading an
-  article aloud (`read <IDS>`). Reading via `read show <IDS>` works without
-  it.
+- **Python 3** (with `venv` support; on Debian/Ubuntu, install `python3-venv` if needed)
+- **`yad`** for displaying article text windows
+- **`~/.local/bin/ftts`** (optional) for text-to-speech audio playback
 
-## Data Storage
+Python dependencies (`feedparser`, `newspaper3k`, and `lxml_html_clean`) are installed automatically into `~/.local/share/brief/venv`.
 
-Everything `brief` creates lives under `~/.local/share/brief/`:
-- `venv/` — the managed Python environment
-- `news.db` — the SQLite database of feeds and saved articles
+## Installation
+
+1. Save the script (for example, as `~/.local/bin/brief`) and make it executable:
+
+   ```bash
+   chmod +x ~/.local/bin/brief
+   ```
+
+2. Run `brief`:
+
+   ```bash
+   brief
+   ```
+
+On the first run, Brief creates the virtual environment and installs dependencies before launching the `(Brief) ` prompt.
+
+## Usage
+
+Start the interactive shell by running `brief`, then use any of the commands below.
+
+### RSS Feeds (`rss`)
+
+| Command | Description |
+| :--- | :--- |
+| `rss list` | List saved RSS feeds sorted by URL. |
+| `rss add <URL>...` | Validate and add one or more RSS feed URLs. |
+| `rss fetch <NUM> <FEED_IDS>` | Fetch up to `<NUM>` entries per selected feed and save new articles. |
+| `rss - <FEED_IDS>` | Delete selected feeds after confirmation. |
+
+Examples:
+
+```text
+(Brief) rss add [https://example.com/feed.xml](https://example.com/feed.xml)
+(Brief) rss list
+(Brief) rss fetch 5 1
+(Brief) rss fetch 3 1-2
+(Brief) rss - 2
+```
+
+### Articles (`read` & `url`)
+
+| Command | Description |
+| :--- | :--- |
+| `read list` | List saved articles sorted by publish date and ID. |
+| `read <IDS> [-]` | Open selected articles in `yad` with `ftts` audio (append `-` to delete after viewing). |
+| `read audio <IDS> [-]` | Same as `read <IDS>`, explicitly enabling audio. |
+| `read show <IDS> [-]` | Open selected articles in `yad` without audio. |
+| `read - <IDS>` | Delete selected articles after confirmation. |
+| `url add <URL>` | Download, parse, and save a single article URL directly. |
+
+Examples:
+
+```text
+(Brief) read list
+(Brief) read 1
+(Brief) read 1-3 -
+(Brief) read show 2
+(Brief) read *
+(Brief) url add [https://example.com/article](https://example.com/article)
+```
+
+### Shell Commands (`help`, `exit`)
+
+- `help` or `?` — List available commands or show usage for a specific command (`help rss`, `help read`).
+- `exit` (or `Ctrl+D`) — Close the database connection and exit Brief.
+
+## Data & Environment Paths
+
+- `~/.local/share/brief/venv` — Managed Python virtual environment.
+- `~/.local/share/brief/news.db` — SQLite database storing `rss_feeds` and `article` records.
+- `~/.local/bin/ftts` — External text-to-speech script invoked during audio playback.

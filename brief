@@ -4,55 +4,48 @@
 This script is self-bootstrapping: on first run it creates its own
 virtual environment under ~/.local/share/brief/venv, installs its
 dependencies into it, and re-executes itself using that venv's Python.
-No separate setup.sh or requirements.txt needed -- REQUIRED below is
-the single source of truth for what gets installed.
 """
 import os
 import sys
+import shutil
+import signal
+import sqlite3
+import tempfile
+import datetime
 import subprocess
+import cmd
 
 APP_DIR = os.path.expanduser("~/.local/share/brief")
 VENV_DIR = os.path.join(APP_DIR, "venv")
 DB_PATH = os.path.join(APP_DIR, "news.db")
+TTS_SCRIPT = os.path.expanduser("~/.local/bin/ftts")
+
 REQUIRED = [
     "feedparser",
     "newspaper3k",
-    # newspaper3k imports lxml.html.clean directly, but lxml 5.2+ split that
-    # submodule out into this separate package. Without it, "import newspaper"
-    # itself raises an ImportError on any modern lxml -- not something a
-    # plain reinstall of newspaper3k alone fixes, since pip succeeds either way.
+    # newspaper3k imports lxml.html.clean directly, which lxml 5.2+ split out.
     "lxml_html_clean",
 ]
 
 
-def _dependencies_installed(venv_python):
-    """Check whether the required packages actually import inside the
-    venv. More reliable than just checking that the venv directory
-    exists -- venv creation can succeed while a later 'pip install'
-    fails partway, leaving a venv with nothing installed in it, which
-    would otherwise be mistaken for 'already set up' on every run after."""
+def _dependencies_installed(venv_python: str) -> bool:
     try:
         subprocess.run(
             [venv_python, "-c", "import feedparser, newspaper"],
-            check=True, capture_output=True,
+            check=True,
+            capture_output=True,
         )
         return True
     except subprocess.CalledProcessError:
         return False
 
 
-def _bootstrap():
-    """Ensure we're running inside our own dedicated venv with
-    dependencies installed, creating the venv and/or (re)installing
-    dependencies only when actually needed, then re-exec this same
-    script using the venv's Python interpreter. Does not return --
-    either replaces the process via os.execv, or exits on a setup
-    failure."""
+def _bootstrap() -> None:
     venv_python = os.path.join(VENV_DIR, "bin", "python3")
 
     if not os.path.exists(venv_python):
         os.makedirs(APP_DIR, exist_ok=True)
-        print(f"🔧 First run: creating environment at {VENV_DIR}...")
+        print(f"First run: creating environment at {VENV_DIR}...")
         try:
             subprocess.run([sys.executable, "-m", "venv", VENV_DIR], check=True)
         except subprocess.CalledProcessError:
@@ -61,7 +54,7 @@ def _bootstrap():
             sys.exit(1)
 
     if not _dependencies_installed(venv_python):
-        print("📦 Installing dependencies...")
+        print("Installing dependencies...")
         try:
             subprocess.run(
                 [venv_python, "-m", "pip", "install", "--upgrade", "pip", *REQUIRED],
@@ -77,60 +70,70 @@ def _bootstrap():
 
 if os.environ.get("BRIEF_BOOTSTRAPPED") != "1":
     _bootstrap()
-    sys.exit(1)  # unreachable: _bootstrap() always execs or exits above
-
-import cmd
-import sqlite3
-import datetime
+    sys.exit(1)
 
 try:
     import feedparser
     from newspaper import Article
 except ImportError:
-    # Should be unreachable since the bootstrap step above guarantees these
-    # are installed, but kept as a safety net in case the venv was manually
-    # tampered with or packages were later uninstalled.
     print("Error: Dependencies missing or corrupted inside the managed environment.")
     print(f"Try deleting {VENV_DIR} and re-running 'brief' to rebuild it.")
     sys.exit(1)
 
-TTS_SCRIPT = os.path.expanduser("~/.local/bin/ftts")
 
 class BriefShell(cmd.Cmd):
     prompt = "(Brief) "
 
     def __init__(self):
         super().__init__()
-        self.last_list = []
-        self.last_rss_list = []
+        self.last_list: list[int] = []
+        self.last_rss_list: list[int] = []
         self.conn = sqlite3.connect(DB_PATH, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
 
-        self.conn.execute("CREATE TABLE IF NOT EXISTS rss_feeds (id INTEGER PRIMARY KEY, url TEXT UNIQUE)")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS article (id INTEGER PRIMARY KEY, url TEXT UNIQUE, title TEXT, content TEXT, source TEXT, fetched_date TEXT, publish_date TEXT)")
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS rss_feeds ("
+            "id INTEGER PRIMARY KEY, url TEXT UNIQUE)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS article ("
+            "id INTEGER PRIMARY KEY, url TEXT UNIQUE, title TEXT, "
+            "content TEXT, source TEXT, fetched_date TEXT, publish_date TEXT)"
+        )
 
-        self.refresh_article_list()
-        self.refresh_rss_list()
+        self.refresh_all_lists()
 
-    def query(self, sql, params=()):
+    def query(self, sql: str, params: tuple = ()):
         with self.conn:
             return self.conn.execute(sql, params)
 
-    def refresh_article_list(self):
-        self.last_list = [r['id'] for r in self.query("SELECT id FROM article ORDER BY publish_date ASC").fetchall()]
+    def _refresh_table_ids(self, table: str, order_by: str) -> list[int]:
+        rows = self.query(f"SELECT id FROM {table} ORDER BY {order_by}").fetchall()
+        return [r["id"] for r in rows]
 
-    def refresh_rss_list(self):
-        self.last_rss_list = [r['id'] for r in self.query("SELECT id FROM rss_feeds ORDER BY url ASC").fetchall()]
+    def refresh_article_list(self) -> None:
+        self.last_list = self._refresh_table_ids("article", "publish_date ASC, id ASC")
 
-    def _resolve_indices(self, id_str, target_list):
-        if id_str == "*":
-            return target_list
+    def refresh_rss_list(self) -> None:
+        self.last_rss_list = self._refresh_table_ids("rss_feeds", "url ASC")
 
-        resolved_indices = []
-        for part in id_str.replace(',', ' ').split():
+    def refresh_all_lists(self) -> None:
+        self.refresh_article_list()
+        self.refresh_rss_list()
+
+    @staticmethod
+    def _resolve_indices(id_str: str, target_list: list[int]) -> list[int]:
+        if not id_str:
+            return []
+        if id_str.strip() == "*":
+            return list(target_list)
+
+        resolved_indices: list[int] = []
+        for part in id_str.replace(",", " ").split():
             try:
-                if '-' in part:
-                    start, end = map(int, part.split('-'))
+                if "-" in part:
+                    start_s, end_s = part.split("-", 1)
+                    start, end = int(start_s), int(end_s)
                     if start <= end:
                         resolved_indices.extend(range(start, end + 1))
                 else:
@@ -138,60 +141,78 @@ class BriefShell(cmd.Cmd):
             except ValueError:
                 continue
 
-        return [target_list[idx - 1] for idx in resolved_indices if 0 < idx <= len(target_list)]
+        seen: set[int] = set()
+        result: list[int] = []
+        for idx in resolved_indices:
+            if 0 < idx <= len(target_list):
+                item_id = target_list[idx - 1]
+                if item_id not in seen:
+                    seen.add(item_id)
+                    result.append(item_id)
+        return result
 
-    def parse_ids(self, id_str):
+    def parse_ids(self, id_str: str) -> list[int]:
         return self._resolve_indices(id_str, self.last_list)
 
-    def parse_feed_ids(self, id_str):
+    def parse_feed_ids(self, id_str: str) -> list[int]:
         return self._resolve_indices(id_str, self.last_rss_list)
 
-    def delete_items(self, table, id_str):
-        if table not in ["article", "rss_feeds"]:
+    def delete_items(self, table: str, id_str: str) -> None:
+        if table == "article":
+            ids = self.parse_ids(id_str)
+            refresh_fn = self.refresh_article_list
+        elif table == "rss_feeds":
+            ids = self.parse_feed_ids(id_str)
+            refresh_fn = self.refresh_rss_list
+        else:
             return
 
-        ids = self.parse_ids(id_str) if table == "article" else self.parse_feed_ids(id_str)
         if not ids:
             print("No valid IDs identified for deletion.")
             return
 
         print(f"Deleting IDs from {table}: {ids}")
-        if input("Confirm? [y/N] ").lower() == 'y':
-            placeholders = ','.join(['?'] * len(ids))
+        if input("Confirm? [y/N] ").strip().lower() == "y":
+            placeholders = ",".join(["?"] * len(ids))
             self.query(f"DELETE FROM {table} WHERE id IN ({placeholders})", ids)
-            self.refresh_article_list() if table == "article" else self.refresh_rss_list()
+            refresh_fn()
 
     @staticmethod
-    def parse_date(src):
-        for attr in ['published_parsed', 'publish_date', 'published']:
+    def parse_date(src) -> datetime.date | None:
+        for attr in ("publish_date", "published_parsed", "published"):
             val = getattr(src, attr, None)
             if not val:
                 continue
             try:
-                if hasattr(val, 'tm_year'):
+                if hasattr(val, "tm_year"):
                     return datetime.date(val.tm_year, val.tm_mon, val.tm_mday)
                 if isinstance(val, datetime.datetime):
                     return val.date()
+                if isinstance(val, datetime.date):
+                    return val
                 if isinstance(val, str):
                     return datetime.date.fromisoformat(val[:10])
             except (ValueError, TypeError):
                 continue
         return None
 
-    def article_summary(self, a, ui_index):
+    @staticmethod
+    def article_summary(row, ui_index: int) -> str:
         site = "unknown"
-        if a['source'] and '//' in a['source']:
-            parts = a['source'].split('/')
-            if len(parts) > 2:
-                site = parts[2].replace("www.", "")
+        source = row["source"] or ""
+        if "//" in source:
+            parts = source.split("/")
+            if len(parts) > 2 and parts[2]:
+                site = parts[2].removeprefix("www.")
 
-        date_str = f"({a['publish_date']}) " if a['publish_date'] else ""
-        return f"{ui_index}. {a['title']} {date_str}[{site}]"
+        date_str = f"({row['publish_date']}) " if row["publish_date"] else ""
+        title = row["title"] or "(Untitled)"
+        return f"{ui_index}. {title} {date_str}[{site}]"
 
-    def save_article(self, url, source_url=None):
+    def save_article(self, url: str, source_url: str | None = None, refresh: bool = True) -> bool:
         try:
             if self.query("SELECT 1 FROM article WHERE url=?", (url,)).fetchone():
-                return
+                return False
 
             art = Article(url)
             art.download()
@@ -199,29 +220,99 @@ class BriefShell(cmd.Cmd):
 
             extracted_date = self.parse_date(art)
             pub_date_str = extracted_date.isoformat() if extracted_date else None
+            fetched_str = datetime.date.today().isoformat()
 
-            self.query("""INSERT INTO article 
-                (url, title, content, source, publish_date) 
-                VALUES (?, ?, ?, ?, ?)""", 
-                (url, art.title, art.text, source_url or url, pub_date_str))
+            self.query(
+                "INSERT INTO article (url, title, content, source, fetched_date, publish_date) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (url, art.title, art.text, source_url or url, fetched_str, pub_date_str),
+            )
 
-            print(f"  + Saved: {art.title[:50]}...")
-            self.refresh_article_list()
+            short_title = (art.title or url)[:50]
+            print(f"  + Saved: {short_title}...")
+            if refresh:
+                self.refresh_article_list()
+            return True
 
         except Exception as e:
             print(f"  ! Failed to parse {url}: {e}")
+            return False
 
+    def _view_article(self, art, use_audio: bool) -> None:
+        if shutil.which("yad") is None:
+            print("Error: 'yad' is not installed or not in PATH.")
+            return
 
-    def do_rss(self, arg):
-        """Commands: rss [list|add URL|fetch NUM NUM|- NUM]"""
+        title = art["title"] or "(Untitled)"
+        full_text = f"{title}\n\n{art['content'] or ''}"
+        tmp_path: str | None = None
+        proc_yad = None
+        proc_tts = None
+
+        try:
+            proc_yad = subprocess.Popen(
+                [
+                    "yad", "--text-info", "--title", title,
+                    "--width=800", "--height=600", "--wrap", "--center",
+                ],
+                stdin=subprocess.PIPE,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+
+            if proc_yad.stdin:
+                try:
+                    proc_yad.stdin.write(full_text)
+                    proc_yad.stdin.close()
+                except (OSError, BrokenPipeError):
+                    pass
+
+            if use_audio:
+                if not os.path.isfile(TTS_SCRIPT):
+                    print(f"Warning: TTS script not found at {TTS_SCRIPT}; showing text only.")
+                else:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", delete=False, suffix=".txt", encoding="utf-8"
+                    ) as tf:
+                        tf.write(full_text)
+                        tmp_path = tf.name
+
+                    proc_tts = subprocess.Popen(
+                        [TTS_SCRIPT, "-f", tmp_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+
+            proc_yad.wait()
+
+        finally:
+            if proc_yad and proc_yad.poll() is None:
+                proc_yad.terminate()
+                proc_yad.wait()
+
+            if proc_tts and proc_tts.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc_tts.pid), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                proc_tts.wait()
+
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def do_rss(self, arg: str) -> None:
+        """Commands: rss [list|add URL...|fetch NUM FEED_IDS|- FEED_IDS]"""
         parts = arg.split()
         if not parts:
             return
 
-        cmd = parts[0]
-        args = parts[1:]
+        cmd_name, args = parts[0], parts[1:]
 
-        if cmd == "list":
+        if cmd_name == "list":
             rows = self.query("SELECT * FROM rss_feeds ORDER BY url ASC").fetchall()
             if not rows:
                 print("No feeds found in the database.")
@@ -229,21 +320,26 @@ class BriefShell(cmd.Cmd):
             for i, r in enumerate(rows, 1):
                 print(f"{i}. {r['url']}")
 
-        elif cmd == "add":
+        elif cmd_name == "add":
+            added_any = False
             for url in args:
                 feed = feedparser.parse(url)
-                if feed.entries or hasattr(feed.feed, 'title'):
+                if feed.entries or getattr(feed.feed, "title", None):
                     self.query("INSERT OR IGNORE INTO rss_feeds (url) VALUES (?)", (url,))
                     print(f"Added: {url}")
+                    added_any = True
                 else:
                     print(f"Invalid or unparsable RSS feed: {url}")
-            self.refresh_rss_list()
+            if added_any:
+                self.refresh_rss_list()
 
-        elif cmd == "fetch" and len(parts) >= 3:
+        elif cmd_name == "fetch" and len(args) >= 2:
             try:
                 num = int(args[0])
+                if num <= 0:
+                    raise ValueError
             except ValueError:
-                print("Error: Fetch count must be an integer.")
+                print("Error: Fetch count must be a positive integer.")
                 return
 
             ids = self.parse_feed_ids(" ".join(args[1:]))
@@ -251,46 +347,41 @@ class BriefShell(cmd.Cmd):
                 print("No valid feed IDs specified.")
                 return
 
+            saved_any = False
             for fid in ids:
-                f = self.query("SELECT * FROM rss_feeds WHERE id=?", (fid,)).fetchone()
-                if not f: 
+                feed_row = self.query("SELECT * FROM rss_feeds WHERE id=?", (fid,)).fetchone()
+                if not feed_row:
                     continue
-                print(f"Fetching from: {f['url']}")
+                print(f"Fetching from: {feed_row['url']}")
                 try:
-                    feed = feedparser.parse(f['url'])
+                    feed = feedparser.parse(feed_row["url"])
                     for entry in feed.entries[:num]:
-                        link = getattr(entry, 'link', None)
-                        if link:
-                            self.save_article(link, source_url=f['url'])
+                        link = getattr(entry, "link", None)
+                        if link and self.save_article(link, source_url=feed_row["url"], refresh=False):
+                            saved_any = True
                 except Exception as e:
                     print(f"  ! Error reading feed data: {e}")
 
-        elif cmd == "-":
+            if saved_any:
+                self.refresh_article_list()
+
+        elif cmd_name == "-":
             self.delete_items("rss_feeds", " ".join(args))
 
-
-    def do_read(self, arg):
-        """Commands: read [list|NUM|*|show NUM|- NUM]"""
+    def do_read(self, arg: str) -> None:
+        """Commands: read [list|IDS|show IDS|- IDS] (append '-' to delete after viewing)"""
         parts = arg.split()
         if not parts:
             return
 
-        first_arg = parts[0]
-        is_implicit_id = (
-            first_arg.isdigit() or
-            first_arg == "*" or
-            ('-' in first_arg and first_arg.replace('-', '').isdigit())
-        )
+        cleanup_after = len(parts) > 1 and parts[-1] == "-"
+        work_parts = parts[:-1] if cleanup_after else parts
+        if not work_parts:
+            return
 
-        if is_implicit_id:
-            cmd = "audio"
-            args = parts
-        else:
-            cmd = first_arg
-            args = parts[1:]
-
-        if cmd == "list":
-            rows = self.query("SELECT * FROM article ORDER BY publish_date ASC").fetchall()
+        first = work_parts[0]
+        if first == "list":
+            rows = self.query("SELECT * FROM article ORDER BY publish_date ASC, id ASC").fetchall()
             if not rows:
                 print("No articles found.")
                 return
@@ -298,107 +389,77 @@ class BriefShell(cmd.Cmd):
                 print(self.article_summary(row, i))
             return
 
-        elif cmd in ["audio", "show"]:
-            cleanup_after = parts[-1] == "-" if parts else False
-            clean_args = " ".join(args[:-1]) if cleanup_after else " ".join(args)
+        if first == "-":
+            self.delete_items("article", " ".join(work_parts[1:]))
+            return
 
-            ids = self.parse_ids(clean_args)
-            if not ids:
-                print("No valid article IDs specified.")
-                return
+        if first == "show":
+            use_audio = False
+            id_spec = " ".join(work_parts[1:])
+        elif first == "audio":
+            use_audio = True
+            id_spec = " ".join(work_parts[1:])
+        else:
+            use_audio = True
+            id_spec = " ".join(work_parts)
 
-            for i, aid in enumerate(ids, 1):
-                art = self.query("SELECT * FROM article WHERE id=?", (aid,)).fetchone()
-                if not art:
-                    continue
+        ids = self.parse_ids(id_spec)
+        if not ids:
+            print("No valid article IDs specified.")
+            return
 
-                print(f"[{i}/{len(ids)}] {art['title']} (Close window to skip/next)")
-                full_text = f"{art['title']}\n\n{art['content']}"
+        deleted_any = False
+        for i, aid in enumerate(ids, 1):
+            art = self.query("SELECT * FROM article WHERE id=?", (aid,)).fetchone()
+            if not art:
+                continue
 
-                tmp_path = None
-                proc_yad = None
-                proc_tts = None
-
-                try:
-                    proc_yad = subprocess.Popen([
-                        "yad", "--text-info", "--title", art['title'],
-                        "--width=800", "--height=600", "--wrap", "--center"
-                    ], stdin=subprocess.PIPE, text=True, stderr=subprocess.DEVNULL)
-
-                    try:
-                        proc_yad.stdin.write(full_text)
-                        proc_yad.stdin.close()
-                    except (OSError, BrokenPipeError):
-                        pass
-
-                    if cmd == "audio":
-                        import tempfile
-                        with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.txt', encoding='utf-8') as tf:
-                            tf.write(full_text)
-                            tmp_path = tf.name
-
-                        proc_tts = subprocess.Popen([TTS_SCRIPT, "-f", tmp_path], stderr=subprocess.DEVNULL)
-
-                    proc_yad.wait()
-
-                except KeyboardInterrupt:
-                    break
-                finally:
-                    if proc_tts and proc_tts.poll() is None:
-                        proc_tts.terminate()
-                        proc_tts.wait()
-
-                    if tmp_path and os.path.exists(tmp_path):
-                        try:
-                            os.remove(tmp_path)
-                        except OSError:
-                            pass
-
-                    if cleanup_after:
-                        self.query("DELETE FROM article WHERE id=?", (aid,))
+            print(f"[{i}/{len(ids)}] {art['title'] or '(Untitled)'} (Close window to skip/next)")
+            try:
+                self._view_article(art, use_audio=use_audio)
+            except KeyboardInterrupt:
+                print("\nStopped playback.")
+                break
 
             if cleanup_after:
-                self.refresh_article_list()
+                self.query("DELETE FROM article WHERE id=?", (aid,))
+                deleted_any = True
 
-        elif cmd == "-":
-            self.delete_items("article", " ".join(args))
+        if deleted_any:
+            self.refresh_article_list()
 
-
-    def do_url(self, arg):
-        """Commands: url add <URL>`"""
+    def do_url(self, arg: str) -> None:
+        """Commands: url add <URL>"""
         parts = arg.split()
         if len(parts) < 2 or parts[0] != "add":
             return
         self.save_article(parts[1])
 
-    def do_help(self, arg):
+    def do_help(self, arg: str) -> None:
         """Shows custom help panels"""
         if arg:
             func_name = f"do_{arg.strip()}"
-            if hasattr(self, func_name):
-                doc = getattr(self, func_name).__doc__
-                if doc:
-                    print(doc.split('\n')[0])
-                    return
+            doc = getattr(getattr(self, func_name, None), "__doc__", None)
+            if doc:
+                print(doc.splitlines()[0])
+                return
             print(f"No help found for command: {arg}")
             return
 
-        print("rss")
-        print("read")
-        print("url")
-        print("help")
-        print("exit")
+        for name in ("rss", "read", "url", "help", "exit"):
+            print(name)
 
-    def do_exit(self, arg):
+    def do_exit(self, arg: str) -> bool:
         """Exit the shell"""
         print("...")
         self.conn.close()
         return True
 
-    def do_EOF(self, arg):
+    def do_EOF(self, arg: str) -> bool:
         """Handle Ctrl+D to exit"""
         return self.do_exit(arg)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     print("Welcome to Brief - CLI RSS News\nType 'help' or '?' for commands.\n")
     BriefShell().cmdloop()
