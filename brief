@@ -6,6 +6,7 @@ virtual environment under ~/.local/share/brief/venv, prompts to install
 missing dependencies into it, and re-executes itself using that venv's Python.
 """
 import os
+import re
 import sys
 import shutil
 import sqlite3
@@ -54,6 +55,13 @@ def _confirm_install(prompt_msg: str) -> bool:
         return False
 
 
+def _is_in_venv(venv_dir: str) -> bool:
+    real_prefix = os.path.realpath(getattr(sys, "prefix", ""))
+    real_base = os.path.realpath(getattr(sys, "base_prefix", real_prefix))
+    real_venv = os.path.realpath(venv_dir)
+    return real_prefix != real_base and real_prefix == real_venv
+
+
 def _bootstrap() -> None:
     venv_python = os.path.join(VENV_DIR, "bin", "python3")
 
@@ -95,7 +103,7 @@ def _bootstrap() -> None:
     os.execv(venv_python, [venv_python, script_path, *sys.argv[1:]])
 
 
-if os.environ.get("BRIEF_BOOTSTRAPPED") != "1":
+if os.environ.get("BRIEF_BOOTSTRAPPED") != "1" or not _is_in_venv(VENV_DIR):
     _bootstrap()
     sys.exit(1)
 
@@ -134,6 +142,14 @@ class BriefShell(cmd.Cmd):
 
         if shutil.which("yad") is None:
             print("Note: 'yad' not found in PATH. Install it (e.g. sudo apt install yad) to view articles.")
+
+    def close(self) -> None:
+        try:
+            if getattr(self, "conn", None) is not None:
+                self.conn.close()
+                self.conn = None
+        except sqlite3.Error:
+            pass
 
     def query(self, sql: str, params: tuple | list = ()):
         with self.conn:
@@ -251,6 +267,12 @@ class BriefShell(cmd.Cmd):
             art.download()
             art.parse()
 
+            title = (art.title or "").strip() or None
+            content = (art.text or "").strip()
+            if not title and not content:
+                print(f"  ! Skipped empty article content at {url}")
+                return False
+
             extracted_date = self.parse_date(art)
             pub_date_str = extracted_date.isoformat() if extracted_date else None
             fetched_str = datetime.date.today().isoformat()
@@ -258,10 +280,10 @@ class BriefShell(cmd.Cmd):
             self.query(
                 "INSERT INTO article (url, title, content, source, fetched_date, publish_date) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (url, art.title, art.text, source_url or url, fetched_str, pub_date_str),
+                (url, title, content, source_url or url, fetched_str, pub_date_str),
             )
 
-            short_title = (art.title or url)[:50]
+            short_title = (title or url)[:50]
             print(f"  + Saved: {short_title}...")
             if refresh:
                 self.refresh_article_list()
@@ -271,19 +293,25 @@ class BriefShell(cmd.Cmd):
             print(f"  ! Failed to parse {url}: {e}")
             return False
 
+    @staticmethod
+    def _clean_window_title(raw_title: str | None) -> str:
+        cleaned = re.sub(r"\s+", " ", (raw_title or "(Untitled)")).strip()
+        return (cleaned[:120] or "(Untitled)")
+
     def _view_article(self, art) -> None:
         if shutil.which("yad") is None:
             print("Error: 'yad' is not installed or not in PATH.")
             return
 
         title = art["title"] or "(Untitled)"
+        win_title = self._clean_window_title(title)
         full_text = f"{title}\n\n{art['content'] or ''}"
         proc_yad = None
 
         try:
             proc_yad = subprocess.Popen(
                 [
-                    "yad", "--text-info", "--title", title,
+                    "yad", "--text-info", "--title", win_title,
                     "--width=800", "--height=600", "--wrap", "--center",
                 ],
                 stdin=subprocess.PIPE,
@@ -304,6 +332,14 @@ class BriefShell(cmd.Cmd):
             if proc_yad and proc_yad.poll() is None:
                 proc_yad.terminate()
                 proc_yad.wait()
+
+    @staticmethod
+    def _looks_like_feed(feed) -> bool:
+        if feed.entries:
+            return True
+        if getattr(feed, "bozo", False):
+            return False
+        return bool(getattr(feed.feed, "title", None))
 
     def do_rss(self, arg: str) -> None:
         """Commands: rss [list|add URL...|fetch NUM FEED_IDS|remove FEED_IDS]"""
@@ -329,7 +365,7 @@ class BriefShell(cmd.Cmd):
             added_any = False
             for url in args:
                 feed = feedparser.parse(url)
-                if feed.entries or getattr(feed.feed, "title", None):
+                if self._looks_like_feed(feed):
                     self.query("INSERT OR IGNORE INTO rss_feeds (url) VALUES (?)", (url,))
                     print(f"Added: {url}")
                     added_any = True
@@ -438,13 +474,13 @@ class BriefShell(cmd.Cmd):
             print(f"No help found for command: {arg}")
             return
 
-        for name in ("rss", "read", "url", "help", "exit"):
+        for name in ("read", "rss", "url", "help", "exit"):
             print(name)
 
     def do_exit(self, arg: str) -> bool:
         """Exit the shell"""
         print("...")
-        self.conn.close()
+        self.close()
         return True
 
     def do_EOF(self, arg: str) -> bool:
@@ -459,4 +495,5 @@ if __name__ == "__main__":
         shell.cmdloop()
     except KeyboardInterrupt:
         print("\nInterrupted. Exiting...")
-        shell.conn.close()
+    finally:
+        shell.close()
